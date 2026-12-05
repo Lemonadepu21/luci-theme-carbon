@@ -2604,4 +2604,5 @@ test('wired totalCount ignores devices without a bridge port', () => {
 
 	assert.equal(model.wired.totalCount, 1, 'a lease without a bridge port is not a wired client');
 	assert.deepEqual(model.wired.ports.map((p) => p.port), ['lan2']);
+	assert.equal(model.totalDevices, 1, 'the topology badge counts attached clients only');
 });

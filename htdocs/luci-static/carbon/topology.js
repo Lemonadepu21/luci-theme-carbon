@@ -836,6 +836,9 @@
 			devs, ifs, wireless, switches, wlNames, ownMacs, allUplinks, gwMac, gateways, devRates
 		});
 		const networks = radios.length ? [] : buildNetworks(ifs, skipIfaces, skipDevs, devRates);
+		// The badge counts the clients the graph actually draws: associated Wi-Fi clients plus wired ones.
+		const wifiDevices = devices ? devices.filter((d) => d && d.wifi && !ownMacs.has(normMac(d.macaddr))).length : 0;
+		const totalDevices = devices ? wifiDevices + (wired.totalCount || 0) : null;
 
 		return {
 			mode,
@@ -845,7 +848,7 @@
 			radios,
 			wired,
 			networks,
-			totalDevices: devices ? devices.length : null
+			totalDevices
 		};
 	}
 
