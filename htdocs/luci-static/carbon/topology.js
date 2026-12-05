@@ -677,6 +677,15 @@
 		const uplinkPorts = uplinkPortSet(allUplinks);
 		const wiredDevices = devices ? devices.filter((d) => d && !d.wifi && !d.gateway && !ownMacs.has(normMac(d.macaddr))) : null;
 		const portGroups = new Map();
+		// Devices learned by the bridge on a wired port; a lease or ARP entry alone is not a wired client.
+		const attachedMacs = new Set();
+		if (fdbAvailable && wiredDevices) {
+			(fdb || []).forEach((e) => {
+				if (!e || typeof e.port !== 'string' || !e.port) return;
+				if (isWirelessDev(e.port, getOwn(devs, e.port), wlNames) || uplinkPorts.has(e.port)) return;
+				attachedMacs.add(normMac(e.mac));
+			});
+		}
 		if (fdbAvailable && wiredDevices) {
 			const fdbByMac = new Map(
 				resolveFdbPorts({ fdb, crowded, devs, ifs, wireless, switches, ownMacs, uplinks: allUplinks, gwMac, gateways, devices })
@@ -685,7 +694,8 @@
 			wiredDevices.forEach((d) => {
 				const port = (typeof d.port === 'string' && d.port) ? d.port : (fdbByMac.get(normMac(d.macaddr)) || null);
 				if (typeof port !== 'string' || !port || isWirelessDev(port, getOwn(devs, port), wlNames)) return;
-				if (uplinkPorts.has(port) || isSharedSwitchPort(switches, port)) return;
+				if (uplinkPorts.has(port)) return;
+				if (isSharedSwitchPort(switches, port)) return;
 				let pg = portGroups.get(port);
 				if (!pg) {
 					const pd = getOwn(devs, port);
@@ -716,9 +726,17 @@
 			if (!r) return;
 			wiredRate = wiredRate ? { down: wiredRate.down + r.tx, up: wiredRate.up + r.rx } : { down: r.tx, up: r.rx };
 		});
+		const wiredCount = wiredDevices
+			? (fdbAvailable
+				? wiredDevices.filter((d) => {
+					const port = (typeof d.port === 'string' && d.port) ? d.port : null;
+					return (port && !isWirelessDev(port, getOwn(devs, port), wlNames) && !uplinkPorts.has(port)) || attachedMacs.has(normMac(d.macaddr));
+				}).length
+				: wiredDevices.length)
+			: null;
 		return {
 			mode: wiredMode,
-			totalCount: wiredDevices ? wiredDevices.length : null,
+			totalCount: wiredCount,
 			rate: wiredRate,
 			ports: wiredMode === 'ports' ? wiredPorts : [],
 			overflowPorts: wiredMode === 'ports' ? overflowPorts : 0,
