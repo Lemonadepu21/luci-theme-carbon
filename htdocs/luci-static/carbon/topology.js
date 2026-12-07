@@ -483,7 +483,7 @@
 		};
 	}
 
-	function resolveFdbPorts(opts) {
+	function resolveWiredFdb(opts, includeSharedSwitch) {
 		opts = opts || {};
 		if (!Array.isArray(opts.fdb) || opts.crowded) return [];
 		const devs = obj(opts.devs);
@@ -519,10 +519,35 @@
 		const out = [];
 		byMac.forEach((x) => {
 			if (isWirelessDev(x.port, getOwn(devs, x.port), wlNames)) return;
-			if (uplinkPorts.has(x.port) || isSharedSwitchPort(switches, x.port)) return;
+			if (uplinkPorts.has(x.port)) return;
+			if (!includeSharedSwitch && isSharedSwitchPort(switches, x.port)) return;
 			out.push({ mac: x.mac, port: x.port });
 		});
 		return out;
+	}
+
+	function resolveFdbPorts(opts) {
+		return resolveWiredFdb(opts, false);
+	}
+
+	function fdbCoversWiredLan(ifs, devs, wlNames, skipIfaces, mode) {
+		const isBackedByBridge = (name) => {
+			const d = getOwn(devs, name);
+			if (isBridgeDev(d)) return true;
+			const vm = VLAN_DEV.exec(name || '');
+			return !!(vm && isBridgeDev(getOwn(devs, vm[1])));
+		};
+		const hasNamedLan = ifs.some((i) => i && i.up && /^lan$/i.test(i.interface || ''));
+		const clientDevs = [];
+		ifs.forEach((i) => {
+			if (!i || !i.up || !i.interface || i.interface === 'loopback') return;
+			const dev = i.l3_device || i.device || '';
+			if (!dev || dev === 'lo') return;
+			if (isExplicitWan(i) || isTunnelIface(i, devs) || isWirelessDev(dev, getOwn(devs, dev), wlNames)) return;
+			if (skipIfaces.has(i.interface) && !/^lan$/i.test(i.interface) && !(mode === 'ap' && !hasNamedLan)) return;
+			clientDevs.push(dev);
+		});
+		return clientDevs.length > 0 && clientDevs.every(isBackedByBridge);
 	}
 
 	function activePhysicalLanPorts(devs, wlNames, uplinkPorts, switches, allUplinks) {
@@ -673,28 +698,26 @@
 	}
 
 	function buildWired(opts) {
-		const { devices, fdb, crowded, fdbAvailable, devs, ifs, wireless, switches, wlNames, ownMacs, allUplinks, gwMac, gateways, devRates } = opts;
+		const { devices, fdb, crowded, fdbAvailable, devs, ifs, wireless, switches, wlNames, ownMacs, allUplinks, skipIfaces, mode, gwMac, gateways, devRates } = opts;
 		const uplinkPorts = uplinkPortSet(allUplinks);
 		const wiredDevices = devices ? devices.filter((d) => d && !d.wifi && !d.gateway && !ownMacs.has(normMac(d.macaddr))) : null;
 		const portGroups = new Map();
-		// Devices learned by the bridge on a wired port; a lease or ARP entry alone is not a wired client.
-		const attachedMacs = new Set();
-		if (fdbAvailable && wiredDevices) {
-			(fdb || []).forEach((e) => {
-				if (!e || typeof e.port !== 'string' || !e.port) return;
-				if (isWirelessDev(e.port, getOwn(devs, e.port), wlNames) || uplinkPorts.has(e.port)) return;
-				attachedMacs.add(normMac(e.mac));
-			});
-		}
+		// When every wired LAN interface is bridged and FDB is available, require a non-wireless,
+		// non-uplink port (or freshest FDB entry, including shared swconfig ports) so lease-only
+		// offline devices are not counted as attached wired clients.
+		const filterByFdb = fdbAvailable && fdbCoversWiredLan(ifs, devs, wlNames, skipIfaces, mode);
+		const attachedWired = [];
 		if (fdbAvailable && wiredDevices) {
 			const fdbByMac = new Map(
-				resolveFdbPorts({ fdb, crowded, devs, ifs, wireless, switches, ownMacs, uplinks: allUplinks, gwMac, gateways, devices })
+				resolveWiredFdb({ fdb, crowded, devs, ifs, wireless, switches, ownMacs, uplinks: allUplinks, gwMac, gateways, devices }, true)
 					.map((x) => [x.mac, x.port])
 			);
 			wiredDevices.forEach((d) => {
-				const port = (typeof d.port === 'string' && d.port) ? d.port : (fdbByMac.get(normMac(d.macaddr)) || null);
+				const mac = normMac(d.macaddr);
+				const port = (typeof d.port === 'string' && d.port) ? d.port : (mac ? (fdbByMac.get(mac) || null) : null);
 				if (typeof port !== 'string' || !port || isWirelessDev(port, getOwn(devs, port), wlNames)) return;
 				if (uplinkPorts.has(port)) return;
+				attachedWired.push(d);
 				if (isSharedSwitchPort(switches, port)) return;
 				let pg = portGroups.get(port);
 				if (!pg) {
@@ -726,17 +749,12 @@
 			if (!r) return;
 			wiredRate = wiredRate ? { down: wiredRate.down + r.tx, up: wiredRate.up + r.rx } : { down: r.tx, up: r.rx };
 		});
-		const wiredCount = wiredDevices
-			? (fdbAvailable
-				? wiredDevices.filter((d) => {
-					const port = (typeof d.port === 'string' && d.port) ? d.port : null;
-					return (port && !isWirelessDev(port, getOwn(devs, port), wlNames) && !uplinkPorts.has(port)) || attachedMacs.has(normMac(d.macaddr));
-				}).length
-				: wiredDevices.length)
-			: null;
+		const matchedWired = wiredDevices ? (filterByFdb ? attachedWired : wiredDevices) : null;
+		const wiredMacs = matchedWired ? matchedWired.map((d) => normMac(d.macaddr)).filter(Boolean) : null;
 		return {
 			mode: wiredMode,
-			totalCount: wiredCount,
+			totalCount: matchedWired ? matchedWired.length : null,
+			macs: wiredMacs,
 			rate: wiredRate,
 			ports: wiredMode === 'ports' ? wiredPorts : [],
 			overflowPorts: wiredMode === 'ports' ? overflowPorts : 0,
@@ -833,7 +851,7 @@
 		const radios = buildRadios(wireless, stations, devRates);
 		const wired = buildWired({
 			devices, fdb: input.fdb, crowded: input.crowded, fdbAvailable,
-			devs, ifs, wireless, switches, wlNames, ownMacs, allUplinks, gwMac, gateways, devRates
+			devs, ifs, wireless, switches, wlNames, ownMacs, allUplinks, skipIfaces, mode, gwMac, gateways, devRates
 		});
 		const networks = radios.length ? [] : buildNetworks(ifs, skipIfaces, skipDevs, devRates);
 		// The badge counts the clients the graph actually draws: associated Wi-Fi clients plus wired ones.
